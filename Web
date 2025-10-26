@@ -1,0 +1,567 @@
+# Plataforma ONG — SQL Schema (PostgreSQL) + OpenAPI 3.0 Spec
+
+Este documento contém dois artefatos:
+
+1. Script SQL para criação das tabelas principais em PostgreSQL.
+2. Especificação OpenAPI 3.0 (YAML) com endpoints essenciais para o MVP.
+
+---
+
+## 1) Script SQL — PostgreSQL
+
+```sql
+-- Enable uuid-ossp extension if not already enabled
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- organizations
+CREATE TABLE organizations (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  name TEXT NOT NULL,
+  mission TEXT,
+  vision TEXT,
+  values TEXT,
+  contact_info JSONB,
+  legal_info JSONB,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT now(),
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT now(),
+  deleted_at TIMESTAMP WITH TIME ZONE
+);
+
+-- users
+CREATE TABLE users (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  organization_id UUID REFERENCES organizations(id) ON DELETE SET NULL,
+  role TEXT NOT NULL CHECK (role IN ('admin','staff','volunteer','donor','visitor')),
+  name TEXT,
+  email TEXT UNIQUE NOT NULL,
+  phone TEXT,
+  password_hash TEXT,
+  profile_data JSONB,
+  email_verified BOOLEAN DEFAULT FALSE,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT now(),
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT now(),
+  deleted_at TIMESTAMP WITH TIME ZONE
+);
+CREATE INDEX idx_users_org_id ON users(organization_id);
+
+-- projects
+CREATE TABLE projects (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  slug TEXT UNIQUE NOT NULL,
+  summary TEXT,
+  description TEXT,
+  category TEXT,
+  goal_amount NUMERIC(14,2) DEFAULT 0,
+  raised_amount NUMERIC(14,2) DEFAULT 0,
+  currency CHAR(3) DEFAULT 'BRL',
+  start_date DATE,
+  end_date DATE,
+  status TEXT NOT NULL CHECK (status IN ('draft','published','archived')) DEFAULT 'draft',
+  metadata JSONB,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT now(),
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT now(),
+  deleted_at TIMESTAMP WITH TIME ZONE
+);
+CREATE INDEX idx_projects_org_id ON projects(organization_id);
+CREATE INDEX idx_projects_status ON projects(status);
+
+-- project_media
+CREATE TABLE project_media (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  project_id UUID REFERENCES projects(id) ON DELETE CASCADE,
+  url TEXT NOT NULL,
+  type TEXT CHECK (type IN ('image','video','other')) DEFAULT 'image',
+  caption TEXT,
+  position INTEGER DEFAULT 0,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT now()
+);
+CREATE INDEX idx_project_media_project ON project_media(project_id);
+
+-- volunteer_opportunities
+CREATE TABLE volunteer_opportunities (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  project_id UUID REFERENCES projects(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  description TEXT,
+  requirements TEXT,
+  slots INTEGER DEFAULT 1,
+  start_date DATE,
+  end_date DATE,
+  location JSONB,
+  remote_flag BOOLEAN DEFAULT FALSE,
+  status TEXT CHECK (status IN ('open','closed','paused')) DEFAULT 'open',
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT now(),
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT now()
+);
+CREATE INDEX idx_vol_op_project ON volunteer_opportunities(project_id);
+
+-- volunteer_applications
+CREATE TABLE volunteer_applications (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  opportunity_id UUID REFERENCES volunteer_opportunities(id) ON DELETE CASCADE,
+  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  status TEXT CHECK (status IN ('applied','shortlisted','accepted','rejected','withdrawn')) DEFAULT 'applied',
+  motivation_text TEXT,
+  cv_url TEXT,
+  submitted_at TIMESTAMP WITH TIME ZONE DEFAULT now(),
+  reviewed_at TIMESTAMP WITH TIME ZONE
+);
+CREATE INDEX idx_vol_app_opportunity ON volunteer_applications(opportunity_id);
+
+-- donations
+CREATE TABLE donations (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  project_id UUID REFERENCES projects(id) ON DELETE SET NULL,
+  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  amount NUMERIC(14,2) NOT NULL,
+  currency CHAR(3) DEFAULT 'BRL',
+  method TEXT, -- e.g., stripe, pix, boleto
+  status TEXT CHECK (status IN ('pending','completed','failed','refunded')) DEFAULT 'pending',
+  gateway_id TEXT, -- e.g., stripe charge id
+  anonymous BOOLEAN DEFAULT FALSE,
+  receipt_url TEXT,
+  donation_date TIMESTAMP WITH TIME ZONE DEFAULT now(),
+  metadata JSONB
+);
+CREATE INDEX idx_donations_project ON donations(project_id);
+CREATE INDEX idx_donations_user ON donations(user_id);
+
+-- campaigns
+CREATE TABLE campaigns (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  description TEXT,
+  goal_amount NUMERIC(14,2) DEFAULT 0,
+  start_date DATE,
+  end_date DATE,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT now(),
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT now()
+);
+
+-- blog_posts
+CREATE TABLE blog_posts (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  slug TEXT UNIQUE NOT NULL,
+  content TEXT,
+  author_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  published_at TIMESTAMP WITH TIME ZONE,
+  tags TEXT[],
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT now(),
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT now()
+);
+
+-- certificates
+CREATE TABLE certificates (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+  project_id UUID REFERENCES projects(id) ON DELETE SET NULL,
+  issued_at TIMESTAMP WITH TIME ZONE DEFAULT now(),
+  pdf_url TEXT,
+  meta JSONB
+);
+
+-- events (activity log)
+CREATE TABLE events (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
+  actor_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  action_type TEXT,
+  payload JSONB,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT now()
+);
+
+-- Simple trigger to update updated_at
+CREATE OR REPLACE FUNCTION trigger_set_timestamp()
+RETURNS TRIGGER AS $$
+BEGIN
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Attach trigger to tables that have updated_at
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'set_timestamp_projects') THEN
+    CREATE TRIGGER set_timestamp_projects
+    BEFORE UPDATE ON projects
+    FOR EACH ROW EXECUTE PROCEDURE trigger_set_timestamp();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'set_timestamp_users') THEN
+    CREATE TRIGGER set_timestamp_users
+    BEFORE UPDATE ON users
+    FOR EACH ROW EXECUTE PROCEDURE trigger_set_timestamp();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'set_timestamp_organizations') THEN
+    CREATE TRIGGER set_timestamp_organizations
+    BEFORE UPDATE ON organizations
+    FOR EACH ROW EXECUTE PROCEDURE trigger_set_timestamp();
+  END IF;
+END;
+$$;
+
+-- Add indexes for full-text search (example for projects title+summary+description)
+ALTER TABLE projects
+  ADD COLUMN IF NOT EXISTS tsv TSVECTOR;
+
+CREATE INDEX IF NOT EXISTS idx_projects_tsv ON projects USING GIN(tsv);
+
+CREATE OR REPLACE FUNCTION projects_tsv_trigger() RETURNS trigger AS $$
+begin
+  new.tsv := to_tsvector('portuguese', coalesce(new.title,'') || ' ' || coalesce(new.summary,'') || ' ' || coalesce(new.description,''));
+  return new;
+end
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS tsvectorupdate ON projects;
+CREATE TRIGGER tsvectorupdate BEFORE INSERT OR UPDATE ON projects
+FOR EACH ROW EXECUTE PROCEDURE projects_tsv_trigger();
+
+```
+
+---
+
+## 2) Especificação OpenAPI 3.0 (YAML)
+
+```
+openapi: 3.0.3
+info:
+  title: Plataforma ONG — API
+  version: '1.0.0'
+  description: API para gerenciar projetos, voluntariado e doações (MVP)
+servers:
+  - url: https://api.example.org/v1
+    description: API principal
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    Error:
+      type: object
+      properties:
+        message:
+          type: string
+    AuthRequest:
+      type: object
+      required: [email,password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+    AuthResponse:
+      type: object
+      properties:
+        accessToken:
+          type: string
+        tokenType:
+          type: string
+          example: Bearer
+        expiresIn:
+          type: integer
+    User:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+    Project:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        slug:
+          type: string
+        summary:
+          type: string
+        description:
+          type: string
+        goal_amount:
+          type: number
+        raised_amount:
+          type: number
+        status:
+          type: string
+    DonationRequest:
+      type: object
+      required: [amount]
+      properties:
+        projectId:
+          type: string
+          format: uuid
+        amount:
+          type: number
+        currency:
+          type: string
+          default: BRL
+        method:
+          type: string
+          example: stripe
+        anonymous:
+          type: boolean
+    VolunteerApplicationRequest:
+      type: object
+      properties:
+        motivation_text:
+          type: string
+        cv_url:
+          type: string
+
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/register:
+    post:
+      summary: Registrar usuário
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthRequest'
+      responses:
+        '201':
+          description: Usuário criado
+        '400':
+          description: Erro de validação
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /auth/login:
+    post:
+      summary: Login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthRequest'
+      responses:
+        '200':
+          description: Token de autenticação
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401':
+          description: Credenciais inválidas
+
+  /projects:
+    get:
+      summary: Listar projetos (filtros: category,search,status)
+      parameters:
+        - in: query
+          name: category
+          schema:
+            type: string
+        - in: query
+          name: search
+          schema:
+            type: string
+        - in: query
+          name: status
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Lista de projetos
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Project'
+
+    post:
+      summary: Criar projeto (admin)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Project'
+      responses:
+        '201':
+          description: Projeto criado
+
+  /projects/{projectId}:
+    get:
+      summary: Obter projeto por id
+      parameters:
+        - in: path
+          name: projectId
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Projeto
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '404':
+          description: Não encontrado
+
+  /projects/{projectId}/donate:
+    post:
+      summary: Iniciar processo de doação para um projeto
+      parameters:
+        - in: path
+          name: projectId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DonationRequest'
+      responses:
+        '201':
+          description: Sessão de pagamento criada (redirect ou client secret)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  paymentSessionId:
+                    type: string
+                  checkoutUrl:
+                    type: string
+
+  /donations:
+    get:
+      summary: Listar doações (admin)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: projectId
+          schema:
+            type: string
+        - in: query
+          name: from
+          schema:
+            type: string
+            format: date
+        - in: query
+          name: to
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Lista de doações
+
+  /volunteer/opportunities:
+    get:
+      summary: Listar oportunidades
+      parameters:
+        - in: query
+          name: projectId
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Lista de oportunidades
+
+    post:
+      summary: Criar oportunidade (admin)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Project'
+      responses:
+        '201':
+          description: Criado
+
+  /volunteer/opportunities/{opportunityId}/apply:
+    post:
+      summary: Candidatar-se a uma oportunidade (autenticado)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: opportunityId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VolunteerApplicationRequest'
+      responses:
+        '201':
+          description: Aplicação cadastrada
+
+  /webhooks/payments:
+    post:
+      summary: Endpoint para receber webhooks do gateway de pagamentos
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Recebido
+
+  /certificates/generate:
+    post:
+      summary: Solicitar geração de certificado (admin)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                userId:
+                  type: string
+                projectId:
+                  type: string
+                hours:
+                  type: number
+      responses:
+        '202':
+          description: Geração aceita (job enfileirado)
+
+
+```
+
+---
+
+### Pronto — próximos pas
